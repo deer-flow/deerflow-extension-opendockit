@@ -15,7 +15,7 @@ jobs:
   compatible-release:
     uses: deer-flow/deer-flow-devops/.github/workflows/extension-reusable-ci.yml@824641827c04f641105c505bfc38632f9fdaa9d6
     with:
-      host_ref: 09a9b755e008a8aa48e34288f722bab75ca89d36
+      host_ref: 67acf28bdc15a2e252708817b397e192eccd587a
   current-main:
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     uses: deer-flow/deer-flow-devops/.github/workflows/extension-reusable-ci.yml@824641827c04f641105c505bfc38632f9fdaa9d6
