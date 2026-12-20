@@ -1,12 +1,12 @@
 [project]
 name = "deerflow-extension-opendockit"
 version = "0.1.0"
-description = "A DeerFlow extension"
+description = "OpenDocKit document conversion for DeerFlow uploads: legacy Office, Hangul, OpenDocument, RTF and mail"
 readme = "README.md"
 requires-python = ">=3.12"
 license = "MIT"
 license-files = ["LICENSE"]
-dependencies = ["deerflow-extension-api>=0.2,<0.3"]
+dependencies = ["deerflow-extension-api>=0.2.16,<0.3", "opendockit>=0.4.3,<0.5"]
 
 [project.entry-points."deerflow.extensions"]
 opendockit = "deerflow_extension_opendockit:install"
