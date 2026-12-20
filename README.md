@@ -76,3 +76,14 @@ python -m pytest tests -q
 
 `tests/test_host_integration.py` loads the extension through the host's own
 loader and converts documents through the host's conversion function.
+
+### What installing it changes in the host
+
+OpenDocKit needs `charset-normalizer` 3.5 or later, and DeerFlow locks an earlier
+one, so installing this package moves that one package of the host. The
+`host-dependencies` job of the CI builds the locked host environment and one with
+this package on the same DeerFlow commit, writes the packages that differ and
+the result of `uv pip check` to the job summary, and runs the same host tests in
+both: the host's own tests of uploads, conversion and file reading, and
+`host_compat/`, which uses only the host. It fails when another package of the
+host moves or a new conflict appears.
