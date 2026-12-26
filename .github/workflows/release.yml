@@ -12,47 +12,164 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  verify:
-    uses: deer-flow/deer-flow-devops/.github/workflows/extension-reusable-ci.yml@824641827c04f641105c505bfc38632f9fdaa9d6
-    with:
-      host_ref: 67acf28bdc15a2e252708817b397e192eccd587a
-
-  build:
-    needs: verify
+  prepare:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      reused: ${{ steps.evidence.outputs.reused }}
+      tag_sha: ${{ steps.tag.outputs.sha }}
+      version: ${{ steps.tag.outputs.version }}
+      host_ref: ${{ steps.policy.outputs.host_ref }}
+      required_stable_refs: ${{ steps.policy.outputs.required_stable_refs }}
+      release_check: ${{ steps.policy.outputs.release_check }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           fetch-depth: 0
           persist-credentials: false
+          path: extension
       - name: Require tag commit on main
-        run: git merge-base --is-ancestor "$GITHUB_SHA" origin/main
+        working-directory: extension
+        run: |
+          test "$(git rev-parse HEAD)" = "$(git rev-parse "${GITHUB_SHA}^{commit}")"
+          git merge-base --is-ancestor HEAD origin/main
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          repository: deer-flow/deer-flow-devops
+          ref: c35fdfbf0c51f8dc8340e055cc55f0536c5bad9e
+          path: version-tools
+          persist-credentials: false
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version: '3.12'
-      - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7
-        with:
-          version: '0.11.1'
+      - name: Read reviewed host policy from the tag tree
+        id: policy
+        run: |
+          test "$(git -C version-tools rev-parse HEAD)" = c35fdfbf0c51f8dc8340e055cc55f0536c5bad9e
+          python3 version-tools/scripts/host_policy.py extension/.github/deerflow-compatibility.toml >> "$GITHUB_OUTPUT"
       - name: Match tag to package version and name
+        id: tag
+        working-directory: extension
         shell: python
         run: |
           import os
+          import subprocess
           import tomllib
           from pathlib import Path
 
           project = tomllib.loads(Path('pyproject.toml').read_text())['project']
           assert project['name'] == os.environ['GITHUB_REPOSITORY'].split('/', 1)[1]
           assert os.environ['GITHUB_REF_NAME'] == 'v' + project['version']
-      - name: Build distributions
-        run: uv build
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
+              output.write('sha=' + subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip() + '\n')
+              output.write('version=' + project['version'] + '\n')
+      - name: Verify trusted main candidate evidence or request fallback
+        id: evidence
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_HOST_REF: ${{ steps.policy.outputs.host_ref }}
+          RELEASE_REQUIRED_STABLE_REFS: ${{ steps.policy.outputs.required_stable_refs }}
+          RELEASE_CHECK: ${{ steps.policy.outputs.release_check }}
+        run: |
+          rc=0
+          python3 version-tools/scripts/release_candidate.py prepare \
+            --extension extension --tools version-tools --devops-ref c35fdfbf0c51f8dc8340e055cc55f0536c5bad9e \
+            --host-ref "$RELEASE_HOST_REF" --required-stable-refs "$RELEASE_REQUIRED_STABLE_REFS" \
+            --release-check "$RELEASE_CHECK" --output dist || rc=$?
+          case "$rc" in
+            0) echo 'reused=true' >> "$GITHUB_OUTPUT" ;;
+            3) echo 'reused=false' >> "$GITHUB_OUTPUT" ;;
+            *) exit "$rc" ;;
+          esac
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: steps.evidence.outputs.reused == 'true'
+        with:
+          name: verified-main-assets-${{ github.run_attempt }}
+          path: dist/*
+          if-no-files-found: error
+
+  fallback:
+    needs: prepare
+    if: needs.prepare.outputs.reused == 'false'
+    permissions:
+      contents: read
+    uses: deer-flow/deer-flow-devops/.github/workflows/extension-reusable-version-ci.yml@c35fdfbf0c51f8dc8340e055cc55f0536c5bad9e
+    with:
+      host_ref: ${{ needs.prepare.outputs.host_ref }}
+      required_stable_refs: ${{ needs.prepare.outputs.required_stable_refs }}
+      release_check: ${{ needs.prepare.outputs.release_check == 'true' }}
+      devops_ref: c35fdfbf0c51f8dc8340e055cc55f0536c5bad9e
+      force_candidate: true
+      source_ref: ${{ needs.prepare.outputs.tag_sha }}
+
+  release-assets:
+    outputs:
+      artifact_name: release-assets-${{ github.run_attempt }}
+    needs: [prepare, fallback]
+    if: >-
+      !cancelled() && needs.prepare.result == 'success' &&
+      ((needs.prepare.outputs.reused == 'true' && needs.fallback.result == 'skipped') ||
+      (needs.prepare.outputs.reused == 'false' && needs.fallback.result == 'success'))
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        if: needs.prepare.outputs.reused == 'true'
+        with:
+          name: verified-main-assets-${{ github.run_attempt }}
+          path: dist/
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        if: needs.prepare.outputs.reused == 'false'
+        with:
+          name: version-candidate-wheel-${{ github.run_attempt }}
+          path: dist/
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        if: needs.prepare.outputs.reused == 'false'
+        with:
+          name: version-candidate-sdist-${{ github.run_attempt }}
+          path: dist/
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        if: needs.prepare.outputs.reused == 'false'
+        with:
+          name: candidate-release-evidence-${{ github.run_attempt }}
+          path: evidence/
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        if: needs.prepare.outputs.reused == 'false'
+        with:
+          repository: deer-flow/deer-flow-devops
+          ref: c35fdfbf0c51f8dc8340e055cc55f0536c5bad9e
+          path: version-tools
+          persist-credentials: false
+      - name: Verify sealed fallback assets before publication
+        if: needs.prepare.outputs.reused == 'false'
+        env:
+          SOURCE_SHA: ${{ needs.prepare.outputs.tag_sha }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+          RELEASE_CHECK: ${{ needs.prepare.outputs.release_check }}
+        run: |
+          python3 version-tools/scripts/release_candidate.py verify-bundle \
+            --evidence evidence/release-candidate.json --assets dist \
+            --repository "$GITHUB_REPOSITORY" --source-sha "$SOURCE_SHA" \
+            --version "$VERSION" --devops-ref c35fdfbf0c51f8dc8340e055cc55f0536c5bad9e --release-check "$RELEASE_CHECK"
+      - name: Require exactly one wheel and sdist
+        shell: python
+        run: |
+          from pathlib import Path
+          files = list(Path('dist').iterdir())
+          assert len(files) == 2 and all(p.is_file() and not p.is_symlink() for p in files)
+          assert len(list(Path('dist').glob('*.whl'))) == 1
+          assert len(list(Path('dist').glob('*.tar.gz'))) == 1
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: distributions
-          path: dist/
+          name: release-assets-${{ github.run_attempt }}
+          path: dist/*
           if-no-files-found: error
 
   publish:
-    needs: build
+    needs: release-assets
     runs-on: ubuntu-latest
     environment: release
     permissions:
@@ -60,20 +177,22 @@ jobs:
     steps:
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
-          name: distributions
+          name: ${{ needs.release-assets.outputs.artifact_name }}
           path: dist/
       - name: Publish to PyPI
         uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # release/v1
+        with:
+          attestations: true
 
   github-release:
-    needs: publish
+    needs: [publish, release-assets]
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
-          name: distributions
+          name: ${{ needs.release-assets.outputs.artifact_name }}
           path: dist/
       - name: Create GitHub Release
         env:
