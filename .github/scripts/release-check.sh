@@ -1,5 +1,4 @@
 #!/usr/bin/env bash
-# Adapted from @hyeonsang010716’s verified no-publish pilot (7f48a47).
 # Release check of this extension (release_check = true in deerflow-compatibility.toml).
 #
 # The DevOps runner starts this in the host's backend directory after it has
