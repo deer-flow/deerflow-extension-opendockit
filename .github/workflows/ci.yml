@@ -7,81 +7,74 @@ on:
   schedule:
     - cron: '17 3 * * 1'
   workflow_dispatch:
+    inputs:
+      verify_release_candidate:
+        description: Verify the reviewed main tree as a fresh release candidate (no publishing)
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
 jobs:
-  compatible-release:
-    uses: deer-flow/deer-flow-devops/.github/workflows/extension-reusable-ci.yml@824641827c04f641105c505bfc38632f9fdaa9d6
-    with:
-      host_ref: 67acf28bdc15a2e252708817b397e192eccd587a
-  current-main:
-    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
-    uses: deer-flow/deer-flow-devops/.github/workflows/extension-reusable-ci.yml@824641827c04f641105c505bfc38632f9fdaa9d6
-    with:
-      host_ref: main
-  # Installing the extension moves a package that the host locks (OpenDocKit
-  # needs a newer charset-normalizer). This job builds the locked host
-  # environment and one with the extension on the same host commit, records
-  # what differs, and runs the same host tests in both.
-  host-dependencies:
+  host-policy:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
-    env:
-      HOST_REF: 67acf28bdc15a2e252708817b397e192eccd587a
-      WITH_EXTENSION: ${{ github.workspace }}/with-extension
-      HOST_TESTS: >-
-        tests/test_file_conversion.py
-        tests/test_file_conversion_cancellation.py
-        tests/test_converters.py
-        tests/test_uploads_router.py
-        tests/test_upload_companions.py
-        tests/test_uploads_manager.py
-        tests/test_client_upload_snapshot.py
-        tests/test_read_file_tool_binary.py
-        tests/test_local_sandbox_encoding.py
-        tests/test_readability.py
+    outputs:
+      host_ref: ${{ steps.policy.outputs.host_ref }}
+      required_stable_refs: ${{ steps.policy.outputs.required_stable_refs }}
+      release_check: ${{ steps.policy.outputs.release_check }}
     steps:
-      - name: Check out DeerFlow host
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
-          repository: bytedance/deer-flow
-          ref: ${{ env.HOST_REF }}
-          path: host
           persist-credentials: false
-      - name: Check out extension
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-        with:
           path: extension
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          repository: deer-flow/deer-flow-devops
+          ref: c35fdfbf0c51f8dc8340e055cc55f0536c5bad9e
           persist-credentials: false
+          path: version-tools
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version: '3.12'
-      - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7
-        with:
-          version: '0.11.1'
-      - name: Install the locked host
-        working-directory: host/backend
-        run: uv sync --locked --group dev
-      - name: Install the locked host with the extension
-        working-directory: host/backend
+      - name: Read reviewed host policy from this source tree
+        id: policy
+        env:
+          FORCE_CANDIDATE: ${{ inputs.verify_release_candidate }}
         run: |
-          UV_PROJECT_ENVIRONMENT="$WITH_EXTENSION" uv sync --locked --group dev
-          uv build ../../extension --wheel --out-dir ../dist
-          uv pip install --python "$WITH_EXTENSION/bin/python" ../dist/*.whl
-      - name: Record what differs between the two environments
-        run: |
-          set -o pipefail
-          python extension/host_compat/compare_environments.py \
-            host/backend/.venv/bin/python "$WITH_EXTENSION/bin/python" | tee -a "$GITHUB_STEP_SUMMARY"
-      - name: Host tests in the locked host
-        if: ${{ !cancelled() }}
-        run: |
-          (cd host/backend && PYTHONPATH=. .venv/bin/python -m pytest -q $HOST_TESTS)
-          (cd extension && ../host/backend/.venv/bin/python -m pytest -q host_compat)
-      - name: The same host tests with the extension installed
-        if: ${{ !cancelled() }}
-        run: |
-          (cd host/backend && PYTHONPATH=. "$WITH_EXTENSION/bin/python" -m pytest -q $HOST_TESTS)
-          (cd extension && "$WITH_EXTENSION/bin/python" -m pytest -q host_compat)
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && "$FORCE_CANDIDATE" == true && "$GITHUB_REF" != refs/heads/main ]]; then
+            echo "Release candidate refresh requires main." >&2
+            exit 1
+          fi
+          test "$(git -C version-tools rev-parse HEAD)" = c35fdfbf0c51f8dc8340e055cc55f0536c5bad9e
+          python3 version-tools/scripts/host_policy.py extension/.github/deerflow-compatibility.toml >> "$GITHUB_OUTPUT"
+
+  compatible-release:
+    needs: host-policy
+    if: github.event_name != 'workflow_dispatch' || !inputs.verify_release_candidate
+    uses: deer-flow/deer-flow-devops/.github/workflows/extension-reusable-ci.yml@c35fdfbf0c51f8dc8340e055cc55f0536c5bad9e
+    with:
+      host_ref: ${{ needs.host-policy.outputs.host_ref }}
+      release_check: ${{ needs.host-policy.outputs.release_check == 'true' }}
+      devops_ref: c35fdfbf0c51f8dc8340e055cc55f0536c5bad9e
+  version-compatibility:
+    needs: host-policy
+    if: >-
+      !cancelled() && (github.event_name == 'pull_request' ||
+      (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
+      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.verify_release_candidate))
+    uses: deer-flow/deer-flow-devops/.github/workflows/extension-reusable-version-ci.yml@c35fdfbf0c51f8dc8340e055cc55f0536c5bad9e
+    with:
+      host_ref: ${{ needs.host-policy.outputs.host_ref }}
+      required_stable_refs: ${{ needs.host-policy.outputs.required_stable_refs }}
+      release_check: ${{ needs.host-policy.outputs.release_check == 'true' }}
+      devops_ref: c35fdfbf0c51f8dc8340e055cc55f0536c5bad9e
+      force_candidate: ${{ github.event_name == 'workflow_dispatch' && inputs.verify_release_candidate }}
+  current-main:
+    needs: host-policy
+    if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && !inputs.verify_release_candidate)
+    uses: deer-flow/deer-flow-devops/.github/workflows/extension-reusable-ci.yml@c35fdfbf0c51f8dc8340e055cc55f0536c5bad9e
+    with:
+      host_ref: main
+      release_check: ${{ needs.host-policy.outputs.release_check == 'true' }}
+      devops_ref: c35fdfbf0c51f8dc8340e055cc55f0536c5bad9e

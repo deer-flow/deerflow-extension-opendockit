@@ -80,10 +80,14 @@ loader and converts documents through the host's conversion function.
 ### What installing it changes in the host
 
 OpenDocKit needs `charset-normalizer` 3.5 or later, and DeerFlow locks an earlier
-one, so installing this package moves that one package of the host. The
-`host-dependencies` job of the CI builds the locked host environment and one with
-this package on the same DeerFlow commit, writes the packages that differ and
-the result of `uv pip check` to the job summary, and runs the same host tests in
-both: the host's own tests of uploads, conversion and file reading, and
-`host_compat/`, which uses only the host. It fails when another package of the
-host moves or a new conflict appears.
+one, so installing this package moves that one package of the host. The release
+check of this repository, `.github/scripts/release-check.sh`, builds the locked
+host environment once more without this package on the same DeerFlow commit,
+writes the packages that differ and the result of `uv pip check` to the job
+summary, and runs the same host tests in both: the host's own tests of uploads,
+conversion and file reading, and `host_compat/`, which uses only the host. It
+fails when another package of the host moves or a new conflict appears.
+
+The check runs in the CI of every pull request and on the wheel of a version
+candidate. A tag reuses a candidate that passed it, or runs it again on a wheel
+built from the tag, so a release is not published without it.
