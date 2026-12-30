@@ -17,64 +17,28 @@ permissions:
   contents: read
 
 jobs:
-  host-policy:
-    runs-on: ubuntu-latest
-    outputs:
-      host_ref: ${{ steps.policy.outputs.host_ref }}
-      required_stable_refs: ${{ steps.policy.outputs.required_stable_refs }}
-      release_check: ${{ steps.policy.outputs.release_check }}
-    steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-        with:
-          persist-credentials: false
-          path: extension
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-        with:
-          repository: deer-flow/deer-flow-devops
-          ref: c35fdfbf0c51f8dc8340e055cc55f0536c5bad9e
-          persist-credentials: false
-          path: version-tools
-      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
-        with:
-          python-version: '3.12'
-      - name: Read reviewed host policy from this source tree
-        id: policy
-        env:
-          FORCE_CANDIDATE: ${{ inputs.verify_release_candidate }}
-        run: |
-          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && "$FORCE_CANDIDATE" == true && "$GITHUB_REF" != refs/heads/main ]]; then
-            echo "Release candidate refresh requires main." >&2
-            exit 1
-          fi
-          test "$(git -C version-tools rev-parse HEAD)" = c35fdfbf0c51f8dc8340e055cc55f0536c5bad9e
-          python3 version-tools/scripts/host_policy.py extension/.github/deerflow-compatibility.toml >> "$GITHUB_OUTPUT"
+  shared-ci:
+    permissions:
+      contents: read
+    uses: deer-flow/deer-flow-devops/.github/workflows/extension-channel-ci-v1.yml@ci-v1
+    with:
+      verify_release_candidate: ${{ github.event_name == 'workflow_dispatch' && inputs.verify_release_candidate }}
+      current_main_on_pr: false
 
-  compatible-release:
-    needs: host-policy
-    if: github.event_name != 'workflow_dispatch' || !inputs.verify_release_candidate
-    uses: deer-flow/deer-flow-devops/.github/workflows/extension-reusable-ci.yml@c35fdfbf0c51f8dc8340e055cc55f0536c5bad9e
-    with:
-      host_ref: ${{ needs.host-policy.outputs.host_ref }}
-      release_check: ${{ needs.host-policy.outputs.release_check == 'true' }}
-      devops_ref: c35fdfbf0c51f8dc8340e055cc55f0536c5bad9e
-  version-compatibility:
-    needs: host-policy
-    if: >-
-      !cancelled() && (github.event_name == 'pull_request' ||
-      (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
-      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.verify_release_candidate))
-    uses: deer-flow/deer-flow-devops/.github/workflows/extension-reusable-version-ci.yml@c35fdfbf0c51f8dc8340e055cc55f0536c5bad9e
-    with:
-      host_ref: ${{ needs.host-policy.outputs.host_ref }}
-      required_stable_refs: ${{ needs.host-policy.outputs.required_stable_refs }}
-      release_check: ${{ needs.host-policy.outputs.release_check == 'true' }}
-      devops_ref: c35fdfbf0c51f8dc8340e055cc55f0536c5bad9e
-      force_candidate: ${{ github.event_name == 'workflow_dispatch' && inputs.verify_release_candidate }}
-  current-main:
-    needs: host-policy
-    if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && !inputs.verify_release_candidate)
-    uses: deer-flow/deer-flow-devops/.github/workflows/extension-reusable-ci.yml@c35fdfbf0c51f8dc8340e055cc55f0536c5bad9e
-    with:
-      host_ref: main
-      release_check: ${{ needs.host-policy.outputs.release_check == 'true' }}
-      devops_ref: c35fdfbf0c51f8dc8340e055cc55f0536c5bad9e
+  # Preserve the existing repository ruleset's required check during migration.
+  # A failed, cancelled, or skipped shared CI must never satisfy this gate.
+  required-compatibility:
+    name: compatible-release / integration
+    needs: shared-ci
+    if: ${{ always() && (github.event_name != 'workflow_dispatch' || !inputs.verify_release_candidate) }}
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - name: Require successful shared CI
+        env:
+          SHARED_CI_RESULT: ${{ needs.shared-ci.result }}
+        run: |
+          test "$SHARED_CI_RESULT" = success || {
+            echo "::error::Shared CI did not succeed: $SHARED_CI_RESULT"
+            exit 1
+          }
