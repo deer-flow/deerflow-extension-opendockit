@@ -12,164 +12,115 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  prepare:
-    runs-on: ubuntu-latest
+  release-assets:
     permissions:
       contents: read
       actions: read
-    outputs:
-      reused: ${{ steps.evidence.outputs.reused }}
-      tag_sha: ${{ steps.tag.outputs.sha }}
-      version: ${{ steps.tag.outputs.version }}
-      host_ref: ${{ steps.policy.outputs.host_ref }}
-      required_stable_refs: ${{ steps.policy.outputs.required_stable_refs }}
-      release_check: ${{ steps.policy.outputs.release_check }}
-    steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-          path: extension
-      - name: Require tag commit on main
-        working-directory: extension
-        run: |
-          test "$(git rev-parse HEAD)" = "$(git rev-parse "${GITHUB_SHA}^{commit}")"
-          git merge-base --is-ancestor HEAD origin/main
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-        with:
-          repository: deer-flow/deer-flow-devops
-          ref: c35fdfbf0c51f8dc8340e055cc55f0536c5bad9e
-          path: version-tools
-          persist-credentials: false
-      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
-        with:
-          python-version: '3.12'
-      - name: Read reviewed host policy from the tag tree
-        id: policy
-        run: |
-          test "$(git -C version-tools rev-parse HEAD)" = c35fdfbf0c51f8dc8340e055cc55f0536c5bad9e
-          python3 version-tools/scripts/host_policy.py extension/.github/deerflow-compatibility.toml >> "$GITHUB_OUTPUT"
-      - name: Match tag to package version and name
-        id: tag
-        working-directory: extension
-        shell: python
-        run: |
-          import os
-          import subprocess
-          import tomllib
-          from pathlib import Path
+    uses: deer-flow/deer-flow-devops/.github/workflows/extension-channel-release-v1.yml@ci-v1
 
-          project = tomllib.loads(Path('pyproject.toml').read_text())['project']
-          assert project['name'] == os.environ['GITHUB_REPOSITORY'].split('/', 1)[1]
-          assert os.environ['GITHUB_REF_NAME'] == 'v' + project['version']
-          with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
-              output.write('sha=' + subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip() + '\n')
-              output.write('version=' + project['version'] + '\n')
-      - name: Verify trusted main candidate evidence or request fallback
-        id: evidence
-        env:
-          GH_TOKEN: ${{ github.token }}
-          RELEASE_HOST_REF: ${{ steps.policy.outputs.host_ref }}
-          RELEASE_REQUIRED_STABLE_REFS: ${{ steps.policy.outputs.required_stable_refs }}
-          RELEASE_CHECK: ${{ steps.policy.outputs.release_check }}
-        run: |
-          rc=0
-          python3 version-tools/scripts/release_candidate.py prepare \
-            --extension extension --tools version-tools --devops-ref c35fdfbf0c51f8dc8340e055cc55f0536c5bad9e \
-            --host-ref "$RELEASE_HOST_REF" --required-stable-refs "$RELEASE_REQUIRED_STABLE_REFS" \
-            --release-check "$RELEASE_CHECK" --output dist || rc=$?
-          case "$rc" in
-            0) echo 'reused=true' >> "$GITHUB_OUTPUT" ;;
-            3) echo 'reused=false' >> "$GITHUB_OUTPUT" ;;
-            *) exit "$rc" ;;
-          esac
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        if: steps.evidence.outputs.reused == 'true'
-        with:
-          name: verified-main-assets-${{ github.run_attempt }}
-          path: dist/*
-          if-no-files-found: error
-
-  fallback:
-    needs: prepare
-    if: needs.prepare.outputs.reused == 'false'
-    permissions:
-      contents: read
-    uses: deer-flow/deer-flow-devops/.github/workflows/extension-reusable-version-ci.yml@c35fdfbf0c51f8dc8340e055cc55f0536c5bad9e
-    with:
-      host_ref: ${{ needs.prepare.outputs.host_ref }}
-      required_stable_refs: ${{ needs.prepare.outputs.required_stable_refs }}
-      release_check: ${{ needs.prepare.outputs.release_check == 'true' }}
-      devops_ref: c35fdfbf0c51f8dc8340e055cc55f0536c5bad9e
-      force_candidate: true
-      source_ref: ${{ needs.prepare.outputs.tag_sha }}
-
-  release-assets:
-    outputs:
-      artifact_name: release-assets-${{ github.run_attempt }}
-    needs: [prepare, fallback]
-    if: >-
-      !cancelled() && needs.prepare.result == 'success' &&
-      ((needs.prepare.outputs.reused == 'true' && needs.fallback.result == 'skipped') ||
-      (needs.prepare.outputs.reused == 'false' && needs.fallback.result == 'success'))
+  verify-channel:
+    needs: release-assets
+    if: ${{ !cancelled() && needs.release-assets.result == 'success' }}
     runs-on: ubuntu-latest
     permissions:
+      actions: read
       contents: read
     steps:
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
-        if: needs.prepare.outputs.reused == 'true'
-        with:
-          name: verified-main-assets-${{ github.run_attempt }}
-          path: dist/
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
-        if: needs.prepare.outputs.reused == 'false'
-        with:
-          name: version-candidate-wheel-${{ github.run_attempt }}
-          path: dist/
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
-        if: needs.prepare.outputs.reused == 'false'
-        with:
-          name: version-candidate-sdist-${{ github.run_attempt }}
-          path: dist/
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
-        if: needs.prepare.outputs.reused == 'false'
-        with:
-          name: candidate-release-evidence-${{ github.run_attempt }}
-          path: evidence/
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-        if: needs.prepare.outputs.reused == 'false'
-        with:
-          repository: deer-flow/deer-flow-devops
-          ref: c35fdfbf0c51f8dc8340e055cc55f0536c5bad9e
-          path: version-tools
-          persist-credentials: false
-      - name: Verify sealed fallback assets before publication
-        if: needs.prepare.outputs.reused == 'false'
-        env:
-          SOURCE_SHA: ${{ needs.prepare.outputs.tag_sha }}
-          VERSION: ${{ needs.prepare.outputs.version }}
-          RELEASE_CHECK: ${{ needs.prepare.outputs.release_check }}
-        run: |
-          python3 version-tools/scripts/release_candidate.py verify-bundle \
-            --evidence evidence/release-candidate.json --assets dist \
-            --repository "$GITHUB_REPOSITORY" --source-sha "$SOURCE_SHA" \
-            --version "$VERSION" --devops-ref c35fdfbf0c51f8dc8340e055cc55f0536c5bad9e --release-check "$RELEASE_CHECK"
-      - name: Require exactly one wheel and sdist
+      - name: Independently verify the actual channel and current attempt
         shell: python
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DEVOPS_REF: ${{ needs.release-assets.outputs.devops_ref }}
+          SOURCE_SHA: ${{ needs.release-assets.outputs.source_sha }}
+          ARTIFACT_NAME: ${{ needs.release-assets.outputs.artifact_name }}
         run: |
-          from pathlib import Path
-          files = list(Path('dist').iterdir())
-          assert len(files) == 2 and all(p.is_file() and not p.is_symlink() for p in files)
-          assert len(list(Path('dist').glob('*.whl'))) == 1
-          assert len(list(Path('dist').glob('*.tar.gz'))) == 1
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: release-assets-${{ github.run_attempt }}
-          path: dist/*
-          if-no-files-found: error
+          import json, os, re, subprocess
+          from urllib.parse import quote
+
+          repo = os.environ["GITHUB_REPOSITORY"]
+          run_id = int(os.environ["GITHUB_RUN_ID"])
+          attempt = int(os.environ["GITHUB_RUN_ATTEMPT"])
+          sha = os.environ["DEVOPS_REF"]
+          source = os.environ["SOURCE_SHA"]
+          tag = os.environ["GITHUB_REF_NAME"]
+          if not all(re.fullmatch(r"[0-9a-f]{40}", x) for x in (sha, source)):
+              raise ValueError("Invalid shared or source revision")
+          if (os.environ["GITHUB_EVENT_NAME"] != "push" or not tag.startswith("v")
+                  or os.environ["GITHUB_REF"] != f"refs/tags/{tag}"):
+              raise ValueError("Release must originate from a version tag push")
+          if os.environ["ARTIFACT_NAME"] != f"release-assets-{attempt}":
+              raise ValueError("Release assets are not from this attempt")
+
+          def api(path):
+              return json.loads(subprocess.check_output(
+                  ["gh", "api", path], text=True, timeout=30))
+
+          run = api(f"repos/{repo}/actions/runs/{run_id}/attempts/{attempt}")
+          if (run.get("id") != run_id or run.get("run_attempt") != attempt
+                  or run.get("event") != "push" or run.get("path") != ".github/workflows/release.yml"
+                  or run.get("head_branch") != tag or run.get("head_sha") != source
+                  or (run.get("repository") or {}).get("full_name") != repo
+                  or (run.get("head_repository") or {}).get("full_name") != repo):
+              raise ValueError("Release run identity, tag or source mismatch")
+          base = "deer-flow/deer-flow-devops/.github/workflows/extension-channel-release-v1.yml"
+          refs = [item for item in run.get("referenced_workflows", [])
+                  if item.get("path", "").split("@", 1)[0] == base]
+          if (len(refs) != 1 or refs[0].get("path") != base + "@ci-v1"
+                  or refs[0].get("ref") != "refs/heads/ci-v1" or refs[0].get("sha") != sha):
+              raise ValueError("Release validation did not run from protected ci-v1 at the reported revision")
+          # Confirm the live tag still names the event commit. Support bounded
+          # annotated-tag peeling, but reject moves, deletion and cycles.
+          live = api(f"repos/{repo}/git/ref/tags/{quote(tag, safe='')}")
+          if live.get("ref") != f"refs/tags/{tag}":
+              raise ValueError("Release tag identity changed")
+          obj = live.get("object") or {}
+          seen = set()
+          for _ in range(5):
+              oid = obj.get("sha", "")
+              if not re.fullmatch(r"[0-9a-f]{40}", oid) or oid in seen:
+                  raise ValueError("Invalid or cyclic release tag")
+              seen.add(oid)
+              if obj.get("type") == "commit":
+                  if oid != source:
+                      raise ValueError("Release tag moved after validation")
+                  break
+              if obj.get("type") != "tag":
+                  raise ValueError("Release tag does not identify a commit")
+              obj = api(f"repos/{repo}/git/tags/{oid}").get("object") or {}
+          else:
+              raise ValueError("Release tag nesting limit exceeded")
+
+          center = "repos/deer-flow/deer-flow-devops"
+
+          def protected_tip(name):
+              branch = api(f"{center}/branches/{name}")
+              tip = (branch.get("commit") or {}).get("sha", "")
+              if branch.get("name") != name or branch.get("protected") is not True or not re.fullmatch(r"[0-9a-f]{40}", tip):
+                  raise ValueError(f"Missing protected center branch: {name}")
+              return tip
+
+          def require_ancestor(older, newer):
+              if older == newer:
+                  return
+              comparison = api(f"{center}/compare/{older}...{newer}")
+              if comparison.get("status") != "ahead" or (comparison.get("merge_base_commit") or {}).get("sha") != older:
+                  raise ValueError("Center channel is not a reviewed fast-forward of main")
+
+          channel_tip = protected_tip("ci-v1")
+          main_tip = protected_tip("main")
+          tags = api(f"{center}/git/matching-refs/tags/ci-v1")
+          if not isinstance(tags, list) or any(item.get("ref") == "refs/tags/ci-v1" for item in tags):
+              raise ValueError("A same-name tag shadows the protected CI channel")
+          # A normal promotion during a run is fine; a rewritten or divergent
+          # channel is not. The actual resolved SHA must remain reachable.
+          require_ancestor(sha, channel_tip)
+          require_ancestor(channel_tip, main_tip)
+          print(f"Verified release channel SHA: {sha}")
 
   publish:
-    needs: release-assets
+    needs: [release-assets, verify-channel]
+    # A deliberately skipped fallback is an indirect dependency.
+    if: ${{ !cancelled() && needs.release-assets.result == 'success' && needs.verify-channel.result == 'success' && needs.release-assets.outputs.artifact_name == format('release-assets-{0}', github.run_attempt) }}
     runs-on: ubuntu-latest
     environment: release
     permissions:
@@ -185,7 +136,8 @@ jobs:
           attestations: true
 
   github-release:
-    needs: [publish, release-assets]
+    needs: [publish, release-assets, verify-channel]
+    if: ${{ !cancelled() && needs.publish.result == 'success' && needs.release-assets.result == 'success' && needs.verify-channel.result == 'success' && needs.release-assets.outputs.artifact_name == format('release-assets-{0}', github.run_attempt) }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -198,3 +150,24 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes
+
+  # A release must never be green when the publisher or GitHub Release is skipped.
+  release-status:
+    needs: [release-assets, verify-channel, publish, github-release]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - name: Require successful publication
+        env:
+          CHANNEL: ${{ needs.verify-channel.result }}
+          ASSETS: ${{ needs.release-assets.result }}
+          PUBLISH: ${{ needs.publish.result }}
+          GITHUB_RELEASE: ${{ needs.github-release.result }}
+        run: |
+          for result in "$CHANNEL" "$ASSETS" "$PUBLISH" "$GITHUB_RELEASE"; do
+            test "$result" = success || {
+              echo "::error::Release incomplete: channel=$CHANNEL assets=$ASSETS publish=$PUBLISH github-release=$GITHUB_RELEASE"
+              exit 1
+            }
+          done
